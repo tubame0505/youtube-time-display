@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X ホーム固定（フォロー中 + 最新）& 不要UI非表示
 // @namespace    http://tampermonkey.net/
-// @version      2.0
-// @description  Xのホームを「フォロー中（最新順）」に固定し、「おすすめ」・プレミアム勧誘・本日のニュースを非表示にします
+// @version      2.1
+// @description  Xのホームを「フォロー中（最新順）」に固定し、「おすすめ」・プレミアム勧誘・本日のニュース・おすすめユーザー・トレンドを非表示にします
 // @author       Your Name
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -102,6 +102,28 @@ a[href*="/i/premium_sign_up"] {
 div[aria-label*="プレミアムにサブスクライブ"],
 div[aria-label*="Subscribe to Premium"],
 [data-testid="news_sidebar"] {
+    display: none !important;
+}
+
+/* サイドバー: おすすめユーザー */
+[aria-label="おすすめユーザー"],
+[aria-label="Who to follow"] {
+    display: none !important;
+}
+
+[data-testid="sidebarColumn"] div:has(> aside[aria-label="おすすめユーザー"]):not(:has([data-testid="SearchBox_Search_Input"])),
+[data-testid="sidebarColumn"] div:has(> aside[aria-label="Who to follow"]):not(:has([data-testid="SearchBox_Search_Input"])) {
+    display: none !important;
+}
+
+/* サイドバー: いまを見つけよう（トレンド） */
+[aria-label="タイムライン: 速報"],
+[aria-label="Timeline: Trending now"] {
+    display: none !important;
+}
+
+[data-testid="sidebarColumn"] section:has([aria-label="タイムライン: 速報"]):not(:has([data-testid="SearchBox_Search_Input"])),
+[data-testid="sidebarColumn"] section:has([aria-label="Timeline: Trending now"]):not(:has([data-testid="SearchBox_Search_Input"])) {
     display: none !important;
 }
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X ホーム固定（フォロー中 + 最新）& 不要UI非表示
 // @namespace    http://tampermonkey.net/
-// @version      2.1
+// @version      2.2
 // @description  Xのホームを「フォロー中（最新順）」に固定し、「おすすめ」・プレミアム勧誘・本日のニュース・おすすめユーザー・トレンドを非表示にします
 // @author       Your Name
 // @match        https://x.com/*
@@ -80,13 +80,13 @@
     // -------------------------------------------------------------------------
     const STYLE_ID = 'xtd-style';
     const CSS = `
-/* ホーム: 「おすすめ」タブを隠す */
-html.xtd-home [data-testid="primaryColumn"] [role="tablist"] > [role="presentation"]:first-child,
-html.xtd-home [data-testid="primaryColumn"] [role="tablist"] > [role="tab"]:first-child {
+/* ホーム: 「おすすめ」タブを隠す（旧UI: primaryColumn / 新UI: main） */
+html.xtd-home :is([data-testid="primaryColumn"], main) [role="tablist"] > [role="presentation"]:first-child,
+html.xtd-home :is([data-testid="primaryColumn"], main) [role="tablist"] > [role="tab"]:first-child {
     display: none !important;
 }
 
-html.xtd-home [data-testid="primaryColumn"] [role="tablist"] > div:first-child:has([role="tab"]) {
+html.xtd-home :is([data-testid="primaryColumn"], main) [role="tablist"] > div:first-child:has([role="tab"]) {
     display: none !important;
 }
 
@@ -134,6 +134,28 @@ div[aria-label*="Subscribe to Premium"],
     display: none !important;
 }
 
+/* 新UI (2026-12〜): 右サイドバーは <aside> 内の <section> カード */
+:is([data-app-frame] aside, main + aside) section:has([data-who-to-follow]) {
+    display: none !important;
+}
+
+:is([data-app-frame] aside, main + aside) section:has(a[href^="/i/trending/"]):not(:has([data-href*="src=trend_click"])):not(:has(> a[href="/explore"])) {
+    display: none !important;
+}
+
+:is([data-app-frame] aside, main + aside) section:has(> a[href="/explore"]) {
+    display: none !important;
+}
+
+:is([data-app-frame] aside, main + aside) section:has(> div > section [data-href*="src=trend_click"]) {
+    display: none !important;
+}
+
+/* JS フォールバックで見出しから特定したカード */
+[data-xtd-hidden] {
+    display: none !important;
+}
+
 /* タイムライン内のプレミアム勧誘カード */
 [data-testid="super-upsell-UpsellCardRenderProperties"],
 [data-testid="super-upsell-UpsellButtonRenderProperties"] {
@@ -151,6 +173,117 @@ div[aria-label*="Subscribe to Premium"],
         style.id = STYLE_ID;
         style.textContent = CSS;
         (document.head || document.documentElement).appendChild(style);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2.5 サイドバーの不要モジュール（新UI 2026-12〜 対応）
+    //      新UI の右サイドバーは [data-app-frame] 内の <aside>、カードは <section>。
+    //      既知の構造は CSS で即時非表示にし、見出しテキストからのフォールバックも行う。
+    // -------------------------------------------------------------------------
+    const SIDEBAR_ROOT_SELECTOR = '[data-testid="sidebarColumn"], [data-app-frame] aside, main + aside';
+    const SIDEBAR_HEADING_SELECTOR = 'h2, h3, [role="heading"]';
+    const SIDEBAR_SEARCH_SELECTOR = '[data-testid="SearchBox_Search_Input"], input[type="search"], [role="search"]';
+    const SIDEBAR_HIDDEN_ATTR = 'data-xtd-hidden';
+    const SIDEBAR_HIDE_PATTERNS = [
+        /^(本日のニュース|今日のニュース|Today[’']s News)$/i,
+        /^(「?いま」?を?(?:見|み)?つけよう|いまどうしてる[？?]?|What[’']s happening|Trending now)$/i,
+        /^(おすすめユーザー|Who to follow)$/i,
+        /^(プレミアム(にサブスクライブ(する)?)?|Subscribe to Premium)$/i
+    ];
+    const SIDEBAR_SCAN_DELAY_MS = 100;
+
+    let sidebarObserver = null;
+    let sidebarRoots = [];
+    let sidebarScanTimer = null;
+
+    function getSidebarRoots() {
+        const roots = [];
+        for (const root of document.querySelectorAll(SIDEBAR_ROOT_SELECTOR)) {
+            if (root.closest('[role="dialog"], [role="menu"], [data-base-ui-portal]')) continue;
+            if (roots.some((existing) => existing.contains(root))) continue;
+            roots.push(root);
+        }
+        return roots;
+    }
+
+    function hideSidebarCard(card, root) {
+        if (!card || card === root || !root.contains(card)) return;
+        if (card.querySelector(SIDEBAR_SEARCH_SELECTOR)) return;
+        if (card.getAttribute(SIDEBAR_HIDDEN_ATTR) === '') return;
+        card.setAttribute(SIDEBAR_HIDDEN_ATTR, '');
+    }
+
+    function findHeadingCard(heading, root) {
+        let card = heading.closest('section');
+        if (card && card !== root && root.contains(card)) return card;
+
+        card = heading.closest('aside');
+        if (card && card !== root && root.contains(card)) return card;
+
+        card = heading;
+        while (card.parentElement && card.parentElement !== root) {
+            const parent = card.parentElement;
+            if (parent.children.length !== 1) break;
+            if (parent.querySelector(SIDEBAR_SEARCH_SELECTOR)) break;
+            card = parent;
+        }
+        return card === heading ? null : card;
+    }
+
+    function findPremiumCard(anchor, root) {
+        let card = anchor.closest('section');
+        if (!card || card === root || !root.contains(card)) {
+            card = anchor.parentElement;
+            if (!card || card === root) return null;
+            while (card.parentElement && card.parentElement !== root && card.parentElement.children.length === 1) {
+                card = card.parentElement;
+            }
+        }
+        if (!card || card === root || !root.contains(card)) return null;
+        if (card.textContent.replace(/\s+/g, '').length > 400) return null;
+        return card;
+    }
+
+    function hideSidebarModules() {
+        for (const root of getSidebarRoots()) {
+            for (const heading of root.querySelectorAll(SIDEBAR_HEADING_SELECTOR)) {
+                const text = (heading.textContent || '').replace(/\s+/g, ' ').trim();
+                if (text.length > 40) continue;
+                if (!SIDEBAR_HIDE_PATTERNS.some((pattern) => pattern.test(text))) continue;
+                hideSidebarCard(findHeadingCard(heading, root), root);
+            }
+            for (const anchor of root.querySelectorAll('a[href^="/i/premium_sign_up"]')) {
+                hideSidebarCard(findPremiumCard(anchor, root), root);
+            }
+        }
+    }
+
+    function scheduleSidebarScan() {
+        if (sidebarScanTimer !== null) return;
+        sidebarScanTimer = setTimeout(() => {
+            sidebarScanTimer = null;
+            hideSidebarModules();
+        }, SIDEBAR_SCAN_DELAY_MS);
+    }
+
+    function refreshSidebarObserver() {
+        const roots = getSidebarRoots();
+        if (roots.length === sidebarRoots.length && roots.every((root, index) => root === sidebarRoots[index])) {
+            return;
+        }
+        if (sidebarObserver) sidebarObserver.disconnect();
+        sidebarRoots = roots;
+        if (!roots.length) return;
+        if (!sidebarObserver) {
+            sidebarObserver = new MutationObserver(scheduleSidebarScan);
+        }
+        for (const root of roots) {
+            sidebarObserver.observe(root, {
+                childList: true,
+                subtree: true,
+                characterData: true
+            });
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -173,7 +306,9 @@ div[aria-label*="Subscribe to Premium"],
     let lastPath = '';
 
     function findFollowingTab() {
-        const scope = document.querySelector('[data-testid="primaryColumn"]') || document;
+        const scope = document.querySelector('[data-testid="primaryColumn"]') ||
+            document.querySelector('main') ||
+            document;
 
         const structural = scope.querySelector(
             'nav [role="tablist"] > div:nth-child(2) > [role="tab"]'
@@ -191,13 +326,19 @@ div[aria-label*="Subscribe to Premium"],
         return null;
     }
 
+    function isTabSelected(tab) {
+        if (tab.getAttribute('aria-selected') === 'true') return true;
+        const dataSelected = tab.getAttribute('data-selected');
+        return dataSelected !== null && dataSelected !== 'false';
+    }
+
     function enforceFollowing() {
         if (location.pathname !== HOME_PATH) return;
 
         const tab = findFollowingTab();
         if (!tab) return;
 
-        if (tab.getAttribute('aria-selected') === 'true') {
+        if (isTabSelected(tab)) {
             // クリックが反映された。以降は外部から「おすすめ」へ戻されても即座に戻せる。
             clickPending = false;
             return;
@@ -250,7 +391,7 @@ div[aria-label*="Subscribe to Premium"],
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['aria-selected']
+            attributeFilter: ['aria-selected', 'data-selected']
         });
     }
 
@@ -287,6 +428,8 @@ div[aria-label*="Subscribe to Premium"],
         const isHome = path === HOME_PATH;
         setHomeClass(isHome);
         injectStyles();
+        refreshSidebarObserver();
+        hideSidebarModules();
 
         if (isHome) {
             startObserver();

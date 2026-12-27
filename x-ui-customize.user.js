@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X ホーム固定（フォロー中 + 最新）& 不要UI非表示
 // @namespace    http://tampermonkey.net/
-// @version      2.2
+// @version      2.3
 // @description  Xのホームを「フォロー中（最新順）」に固定し、「おすすめ」・プレミアム勧誘・本日のニュース・おすすめユーザー・トレンドを非表示にします
 // @author       Your Name
 // @match        https://x.com/*
@@ -19,7 +19,7 @@
     // 1. 「最新」固定
     //    Following タイムラインは /HomeLatestTimeline に enableRanking を付けて
     //    リクエストされる。true = トップ（ランキング）、false = 最新（時系列）。
-    //    @run-at document-start で X 本体より先に XHR をフックし、常に false にする。
+    //    @run-at document-start で X 本体より先に XHR と fetch をフックし、常に false にする。
     // -------------------------------------------------------------------------
     const HOME_LATEST_PATH = '/HomeLatestTimeline';
     const XTD_REQUEST_URL = Symbol('xtdRequestUrl');
@@ -32,6 +32,66 @@
         return true;
     }
 
+    // variables は JSON 文字列として二重エンコードされている場合がある
+    function parseVariables(raw) {
+        try {
+            let value = JSON.parse(raw);
+            if (typeof value === 'string') value = JSON.parse(value);
+            return value && typeof value === 'object' ? value : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // URL の variables パラメータを書き換えた新しい URL 文字列を返す（変化なしは null）
+    function rewriteUrlString(urlString) {
+        if (typeof urlString !== 'string' || !urlString.includes(HOME_LATEST_PATH)) return null;
+        try {
+            const requestUrl = new URL(urlString, location.href);
+            const rawVariables = requestUrl.searchParams.get('variables');
+            if (!rawVariables) return null;
+            const variables = parseVariables(rawVariables);
+            if (!variables || !forceChronological(variables)) return null;
+            requestUrl.searchParams.set('variables', JSON.stringify(variables));
+            return requestUrl.toString();
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // JSON ボディの variables を書き換えた新しいボディ文字列を返す（変化なしは null）
+    function rewriteJsonBody(body) {
+        if (typeof body !== 'string') return null;
+        try {
+            const data = JSON.parse(body);
+            if (!data || typeof data !== 'object') return null;
+            let variables = data.variables;
+            if (typeof variables === 'string') variables = parseVariables(variables);
+            if (variables && typeof variables === 'object' && forceChronological(variables)) {
+                return JSON.stringify(data);
+            }
+            if (forceChronological(data)) return JSON.stringify(data);
+            return null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // URLSearchParams の variables を書き換えた新しい URLSearchParams を返す（変化なしは null）
+    function rewriteUrlSearchParamsBody(params) {
+        try {
+            const rawVariables = params.get('variables');
+            if (!rawVariables) return null;
+            const variables = parseVariables(rawVariables);
+            if (!variables || !forceChronological(variables)) return null;
+            const next = new URLSearchParams(params);
+            next.set('variables', JSON.stringify(variables));
+            return next;
+        } catch (_) {
+            return null;
+        }
+    }
+
     const nativeOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
         this[XTD_REQUEST_URL] = null;
@@ -39,15 +99,8 @@
             const urlString = typeof url === 'string' ? url : String(url);
             if (urlString.includes(HOME_LATEST_PATH)) {
                 if (String(method).toUpperCase() === 'GET') {
-                    const requestUrl = new URL(urlString, location.href);
-                    const rawVariables = requestUrl.searchParams.get('variables');
-                    if (rawVariables) {
-                        const variables = JSON.parse(rawVariables);
-                        if (forceChronological(variables)) {
-                            requestUrl.searchParams.set('variables', JSON.stringify(variables));
-                            url = requestUrl.toString();
-                        }
-                    }
+                    const rewrittenUrl = rewriteUrlString(urlString);
+                    if (rewrittenUrl) url = rewrittenUrl;
                 } else {
                     // POST の variables は send() 側で書き換える
                     this[XTD_REQUEST_URL] = urlString;
@@ -61,18 +114,116 @@
 
     const nativeSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (body) {
-        if (this[XTD_REQUEST_URL] && typeof body === 'string') {
-            try {
-                const data = JSON.parse(body);
-                if (data && forceChronological(data.variables)) {
-                    body = JSON.stringify(data);
-                }
-            } catch (_) {
-                // JSON 以外のボディはそのまま流す
+        if (this[XTD_REQUEST_URL]) {
+            if (typeof body === 'string') {
+                const rewritten = rewriteJsonBody(body);
+                if (rewritten !== null) body = rewritten;
+            } else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+                const rewritten = rewriteUrlSearchParamsBody(body);
+                if (rewritten) body = rewritten;
             }
         }
         return nativeSend.call(this, body);
     };
+
+    // fetch でも HomeLatestTimeline を書き換える。
+    // 新UI (2026-12〜) では GraphQL が fetch 経由になったため、XHR フックだけでは固定できない。
+    if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            if (typeof input === 'string' || input instanceof URL) {
+                const urlString = String(input);
+                if (!urlString.includes(HOME_LATEST_PATH)) return nativeFetch(input, init);
+                const rewrittenUrl = rewriteUrlString(urlString);
+                let rewrittenBody = null;
+                let hasRewrittenBody = false;
+                if (init && typeof init.body === 'string') {
+                    const rewritten = rewriteJsonBody(init.body);
+                    if (rewritten !== null) {
+                        rewrittenBody = rewritten;
+                        hasRewrittenBody = true;
+                    }
+                } else if (init && typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) {
+                    const rewritten = rewriteUrlSearchParamsBody(init.body);
+                    if (rewritten) {
+                        rewrittenBody = rewritten;
+                        hasRewrittenBody = true;
+                    }
+                }
+                if (!rewrittenUrl && !hasRewrittenBody) return nativeFetch(input, init);
+                const nextInit = hasRewrittenBody ? { ...init, body: rewrittenBody } : init;
+                return nativeFetch(rewrittenUrl || input, nextInit);
+            }
+
+            if (typeof Request !== 'undefined' && input instanceof Request) {
+                const rewrittenUrl = rewriteUrlString(input.url);
+
+                // init.body が指定されている場合はそちらを優先して書き換える
+                if (init && typeof init.body === 'string') {
+                    const rewritten = rewriteJsonBody(init.body);
+                    if (rewritten !== null || rewrittenUrl) {
+                        return nativeFetch(
+                            rewrittenUrl ? new Request(rewrittenUrl, input) : input,
+                            { ...init, body: rewritten !== null ? rewritten : init.body }
+                        );
+                    }
+                    return nativeFetch(input, init);
+                }
+                if (init && typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) {
+                    const rewritten = rewriteUrlSearchParamsBody(init.body);
+                    if (rewritten || rewrittenUrl) {
+                        return nativeFetch(
+                            rewrittenUrl ? new Request(rewrittenUrl, input) : input,
+                            { ...init, body: rewritten || init.body }
+                        );
+                    }
+                    return nativeFetch(input, init);
+                }
+
+                const contentType = input.headers.get('content-type') || '';
+                const isJsonBody = input.method !== 'GET' && input.method !== 'HEAD' &&
+                    (contentType.includes('application/json') || contentType.includes('application/x-www-form-urlencoded'));
+                if (!isJsonBody) {
+                    return rewrittenUrl ? nativeFetch(new Request(rewrittenUrl, input), init) : nativeFetch(input, init);
+                }
+
+                // JSON / フォームボディは clone して読み、書き換えてから送信する
+                return input.clone().text().then((text) => {
+                    let rewrittenBody = null;
+                    let hasRewrittenBody = false;
+                    if (contentType.includes('application/json')) {
+                        const rewritten = rewriteJsonBody(text);
+                        if (rewritten !== null) {
+                            rewrittenBody = rewritten;
+                            hasRewrittenBody = true;
+                        }
+                    } else {
+                        const rewritten = rewriteUrlSearchParamsBody(new URLSearchParams(text));
+                        if (rewritten) {
+                            rewrittenBody = rewritten.toString();
+                            hasRewrittenBody = true;
+                        }
+                    }
+                    if (!rewrittenUrl && !hasRewrittenBody) return nativeFetch(input, init);
+                    if (!hasRewrittenBody) return nativeFetch(new Request(rewrittenUrl, input), init);
+                    return nativeFetch(new Request(rewrittenUrl || input.url, {
+                        method: input.method,
+                        headers: input.headers,
+                        body: rewrittenBody,
+                        credentials: input.credentials,
+                        mode: input.mode,
+                        cache: input.cache,
+                        redirect: input.redirect,
+                        referrer: input.referrer,
+                        signal: input.signal,
+                        integrity: input.integrity
+                    }), init);
+                }).catch(() => nativeFetch(input, init));
+            }
+
+            return nativeFetch(input, init);
+        };
+    }
 
     // -------------------------------------------------------------------------
     // 2. 不要UIの非表示
